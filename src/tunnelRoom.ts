@@ -1,7 +1,6 @@
 // src/tunnelRoom.ts
 import { DurableObject } from "cloudflare:workers";
 import { Env, Role, DO_STATE_KEYS, DB_CONFIG } from "./types";
-import { BufferStore } from "./db/bufferStore";
 import { inferRole, validateFrame, generateRoutingId } from "./utils/fido";
 import { createError } from "./utils/response";
 
@@ -10,143 +9,87 @@ interface SocketAttachment {
     sessionDeadline: number;
 }
 
-/**
- * FIDO caBLE Tunnel Core Room Class (Durable Object) - v4.3 (Fixed)
- * Standard-compliant PASSKEY tunnel with hibernation support and offline SQLite buffering.
- */
 export class TunnelRoom extends DurableObject<Env> {
-    private db: BufferStore;
+    private clientPayloadCache: string | null = null;
 
     /**
-     * Cache persistent state flags in memory to prevent redundant billed storage reads within the same isolate lifecycle.
+     * Short-circuit reciprocal close events during active teardown to avoid redundant storage reads.
      */
-    private isTombstonedCache: boolean = false;
-    private isContactCache: boolean | null = null;
-    private clientPayloadCache: string | null = null;
+    private isSealing: boolean = false;
 
     constructor(ctx: DurableObjectState, env: Env) {
         super(ctx, env);
-        
-        // Instantiate the built-in SQLite data access layer
-        this.db = new BufferStore(this.ctx.storage.sql);
-
-        // Enforce fail-fast schema and tombstone initialization before delivering any events so broken isolates abort and reset cleanly.
-        this.ctx.blockConcurrencyWhile(async () => {
-            // Skip schema creation when waking a tombstoned instance for final eviction to avoid billed SQLite page writes.
-            this.isTombstonedCache = !!(await this.ctx.storage.get(DO_STATE_KEYS.TOMBSTONED));
-            if (!this.isTombstonedCache) {
-                this.db.initSchema();
-            }
-        });
     }
 
     async fetch(request: Request): Promise<Response> {
         const url = new URL(request.url);
         const path = url.pathname;
-        
-        // 1. Return 410 Gone if tombstoned to prevent session reuse and replay attacks.
-        if (this.isTombstonedCache) {
-            return createError("Gone: Tunnel is exhausted and permanently sealed", 410);
-        }
 
         const isContact = path.startsWith("/cable/contact/");
+        const isConnect = path.startsWith("/cable/connect/");
         const isNew = path.startsWith("/cable/new/");
 
-        // 2. Persist state indicating a state-assisted link transaction only once per room lifecycle.
-        if (isContact && !this.isContactCache) {
-            await this.ctx.storage.put(DO_STATE_KEYS.IS_CONTACT, true);
-        }
-        this.isContactCache = isContact;
-
-        // 3. Extract client payload and check active sockets to initialize fresh session state.
         const clientPayload = request.headers.get("X-caBLE-Client-Payload");
         const hasClientPayload = clientPayload !== null;
 
-        // Persist X-caBLE-Client-Payload when the client initiates a state-assisted transaction so the authenticator can retrieve it upon connecting.
+        const role = inferRole(path, hasClientPayload);
+        const peerRole: Role = role === "client" ? "authenticator" : "client";
+
+        const activePeerSockets = this.ctx.getWebSockets(peerRole).filter(s => s.readyState === 1);
+        const activeSameRoleSockets = this.ctx.getWebSockets(role).filter(s => s.readyState === 1);
+
+        // Reject orphaned "/cable/connect/" upgrades because the authenticator must allocate "/cable/new/" before BLE advertising.
+        if (isConnect && activePeerSockets.length === 0) {
+            return createError("Not Found: Tunnel is not active", 404);
+        }
+
+        // Prevent duplicate upgrades from disrupting an active Noise session once both roles are paired.
+        if (activePeerSockets.length > 0 && activeSameRoleSockets.length > 0) {
+            return createError("Forbidden: Room is full", 403);
+        }
+
+        // Persist X-caBLE-Client-Payload on state-assisted initiation so the authenticator can derive EID and PSK keys.
         if (isContact && hasClientPayload) {
             const normalizedPayload = clientPayload.toLowerCase();
-            const activeAuthSockets = this.ctx.getWebSockets("authenticator").filter(s => s.readyState === 1);
-            // Purge unconsumed frames from aborted prior transactions to prevent Noise NKpsk0 handshake corruption.
-            if (this.clientPayloadCache !== normalizedPayload && activeAuthSockets.length === 0) {
-                this.db.clearAll();
-            }
             this.clientPayloadCache = normalizedPayload;
             await this.ctx.storage.put(DO_STATE_KEYS.CLIENT_PAYLOAD, normalizedPayload);
         }
 
-        // Mark buffer empty only when the first peer arrives in a fresh session with no pending alarm.
-        const pendingAlarm = await this.ctx.storage.getAlarm();
-        const activeSockets = this.ctx.getWebSockets().filter(s => s.readyState === 1);
-        if (activeSockets.length === 0 && pendingAlarm === null) {
-            this.db.markEmpty();
-        }
-
-        // Anchor an immutable session deadline across peer joins, reconnects, and hibernation wakes to prevent TTL extension.
+        // Anchor an immutable session deadline across peer joins to prevent TTL extension without reading storage.
         const now = Date.now();
-        const existingAttachment = activeSockets[0]?.deserializeAttachment() as SocketAttachment | null;
-        const sessionDeadline = existingAttachment?.sessionDeadline
-            ?? (pendingAlarm !== null && pendingAlarm > now ? pendingAlarm : now + DB_CONFIG.SESSION_TTL_MS);
+        const anchorSocket = activePeerSockets[0] ?? activeSameRoleSockets[0];
+        const existingDeadline = (anchorSocket?.deserializeAttachment() as SocketAttachment | null)?.sessionDeadline;
+        const hasValidAlarm = existingDeadline !== undefined && existingDeadline > now;
+        const sessionDeadline = hasValidAlarm ? existingDeadline : now + DB_CONFIG.SESSION_TTL_MS;
 
-        // Resolve participant role directly from endpoint semantics to support non-browser native clients.
-        const role = inferRole(path, hasClientPayload);
-
-        // 4. Close any stale connection of the same role and inherit its frame counter to prevent reconnect quota bypass.
-        const existingSameRoleSockets = this.ctx.getWebSockets(role).filter(s => s.readyState === 1);
-        let inheritedFrames = 0;
-        for (const sock of existingSameRoleSockets) {
-            const prevAttachment = sock.deserializeAttachment() as SocketAttachment | null;
-            if (prevAttachment && prevAttachment.relayedFrames > inheritedFrames) {
-                inheritedFrames = prevAttachment.relayedFrames;
-            }
-            try { 
-                sock.close(1000, "Replaced by new connection session"); 
-            } catch (e) {}
+        // Evict stale pre-pairing socket of the same role so QR re-scans recover cleanly.
+        for (const sock of activeSameRoleSockets) {
+            try {
+                sock.close(1000, "Replaced by new connection session");
+            } catch {}
         }
 
-        // Enforce maximum capacity of 2 active peers per tunnel.
-        const updatedSockets = this.ctx.getWebSockets().filter(s => s.readyState === 1);
-        if (updatedSockets.length >= 2 && existingSameRoleSockets.length === 0) {
-            return createError("Forbidden: Room is full", 403);
-        }
+        this.isSealing = false;
 
-        // 5. Perform WebSocket handshake and upgrade.
         const pair = new WebSocketPair();
         const [client, server] = Object.values(pair);
 
-        // Accept WebSocket with the role tag for hibernation state recovery.
         this.ctx.acceptWebSocket(server, [role]);
+        server.serializeAttachment({ relayedFrames: 0, sessionDeadline });
 
-        // Attach frame counter and immutable deadline to survive Durable Object hibernation without billed storage writes.
-        server.serializeAttachment({ relayedFrames: inheritedFrames, sessionDeadline });
-
-        // Arm or restore the session alarm only when changed to skip redundant storage writes on normal peer joins.
-        if (pendingAlarm !== sessionDeadline) {
+        // Arm lifecycle alarm only when initializing a fresh room to avoid redundant billed row writes on peer join.
+        if (!hasValidAlarm) {
             await this.ctx.storage.setAlarm(sessionDeadline);
         }
 
-        // 6. Retrieve and dispatch offline buffered messages.
-        try {
-            const messagesToDispatch = this.db.consumeMessages(role);
-            for (const msg of messagesToDispatch) {
-                try {
-                    server.send(msg);
-                } catch (e) {
-                    console.error("Failed to deliver recovered buffer message to reconnected peer", e);
-                }
-            }
-        } catch (error) {
-            console.error("Failed to consume offline buffered messages:", error);
-        }
-
-        // 7. Construct compliant response headers.
         const headers = new Headers();
         headers.set("Sec-WebSocket-Protocol", "fido.cable");
-        
+
         if (isNew) {
             headers.set("X-Cable-Routing-Id", generateRoutingId());
         }
 
-        // Forward the client payload header to the mobile authenticator on state-assisted transactions so it can derive the BLE EID key and Noise PSK.
+        // Forward cached client payload on state-assisted transactions so the authenticator can derive BLE proximity keys.
         if (isContact && role === "authenticator") {
             if (this.clientPayloadCache === null) {
                 this.clientPayloadCache = (await this.ctx.storage.get<string>(DO_STATE_KEYS.CLIENT_PAYLOAD)) ?? null;
@@ -159,21 +102,23 @@ export class TunnelRoom extends DurableObject<Env> {
         return new Response(null, { status: 101, webSocket: client, headers });
     }
 
-    /**
-     * [Hibernation API] Handle incoming WebSocket message frames.
-     */
     async webSocketMessage(ws: WebSocket, message: ArrayBuffer | string) {
+        // Drop in-flight frames from closing sockets or tunnels undergoing teardown.
+        if (this.isSealing || ws.readyState !== 1) return;
+
         const check = validateFrame(message);
         if (!check.valid) {
             ws.close(check.code!, check.reason);
+            await this.sealTunnel(1001, "Peer protocol violation", ws);
             return;
         }
 
-        // Persist frame count in WebSocket attachment while preserving sessionDeadline across hibernation cycles.
+        // Track frame count in socket attachment to cap relay abuse across hibernation without billed storage writes.
         const attachment = ws.deserializeAttachment() as SocketAttachment | null;
         const currentFrames = (attachment?.relayedFrames ?? 0) + 1;
         if (currentFrames > DB_CONFIG.MAX_RELAYED_FRAMES) {
             ws.close(1008, "Policy Violation: Maximum session frame limit exceeded");
+            await this.sealTunnel(1001, "Peer policy violation", ws);
             return;
         }
         ws.serializeAttachment({
@@ -182,152 +127,85 @@ export class TunnelRoom extends DurableObject<Env> {
         });
 
         const tags = this.ctx.getTags(ws);
-        const myRole = (tags && tags.length > 0 ? tags[0] : "client") as Role; // Retrieve role from socket tags.
+        const myRole = (tags && tags.length > 0 ? tags[0] : "client") as Role;
         const targetRole: Role = myRole === "client" ? "authenticator" : "client";
-        
+
         const peerSockets = this.ctx.getWebSockets(targetRole).filter(s => s.readyState === 1);
 
-        if (peerSockets.length > 0) {
-            for (const peer of peerSockets) {
-                try { 
-                    peer.send(message); 
-                } catch (e) {
-                    console.error("Relay fail, buffered locally instead", e);
-                    try {
-                        this.db.saveMessage(myRole, message as ArrayBuffer);
-                    } catch (dbError) {
-                        this.handleBufferError(ws, dbError);
-                    }
-                }
-            }
-        } else {
+        // Tear down immediately when counterparty is absent because CTAP 2.3 Noise sessions cannot resume across disconnects.
+        if (peerSockets.length === 0) {
+            ws.close(1001, "Peer disconnected");
+            await this.sealTunnel(1001, "Peer disconnected", ws);
+            return;
+        }
+
+        for (const peer of peerSockets) {
             try {
-                this.db.saveMessage(myRole, message as ArrayBuffer);
-            } catch (dbError) {
-                this.handleBufferError(ws, dbError);
+                peer.send(message);
+            } catch (error) {
+                console.error("[caBLE] Failed to relay frame to peer:", error);
+                ws.close(1001, "Peer disconnected");
+                await this.sealTunnel(1001, "Peer disconnected", ws);
+                return;
             }
         }
     }
 
-    private handleBufferError(ws: WebSocket, error: unknown) {
-        const reason = error instanceof Error ? error.message : "Unknown buffer failure";
-        if (reason.includes("Buffer overflow")) {
-            ws.close(1009, "Offline buffer capacity exceeded");
-        } else {
-            console.error("[caBLE] Offline buffer storage failure:", error);
-            ws.close(1011, "Internal offline buffer failure");
-        }
+    async webSocketClose(ws: WebSocket, code: number, _reason: string, wasClean: boolean) {
+        // Rely on runtime auto-reply for incoming Close frames (compatibility_date >= 2026-04-07) and propagate teardown.
+        await this.handleDisconnect(ws, code, wasClean);
     }
 
-    async webSocketClose(ws: WebSocket, code: number, reason: string, wasClean: boolean) {
-        // Process disconnect routing before completing the close handshake so socket tags remain accessible.
-        await this.handleDisconnect(ws);
-
-        // Complete the WebSocket closing handshake using a valid status code to prevent hanging TCP connections.
-        const safeCode = (code >= 1000 && code <= 4999 && code !== 1005 && code !== 1006) ? code : 1000;
-        try {
-            ws.close(safeCode, reason || "Connection closed");
-        } catch (e) {}
+    async webSocketError(ws: WebSocket, _error: unknown) {
+        await this.handleDisconnect(ws, 1006, false);
     }
 
-    async webSocketError(ws: WebSocket, error: unknown) {
-        await this.handleDisconnect(ws);
-    }
-
-    /**
-     * Schedule reconnect grace period or immediate teardown without persisting redundant state keys.
-     */
-    private async handleDisconnect(ws: WebSocket) {
-        // Short-circuit if the room is already tombstoned in memory.
-        if (this.isTombstonedCache) return;
+    private async handleDisconnect(ws: WebSocket, code: number, wasClean: boolean) {
+        if (this.isSealing) return;
 
         const tags = this.ctx.getTags(ws);
         if (!tags || tags.length === 0) return;
 
-        // Ignore late close events from sockets evicted by sealTunnel() after the lifecycle alarm was already cleared.
+        const myRole = tags[0] as Role;
+
+        // Ignore delayed close events from pre-pairing sockets replaced by an active session or from prior expired sessions.
+        const wsDeadline = (ws.deserializeAttachment() as SocketAttachment | null)?.sessionDeadline;
+        const activeSameRoleSockets = this.ctx.getWebSockets(myRole).filter(s => s !== ws && s.readyState === 1);
+        if (activeSameRoleSockets.length > 0) {
+            return;
+        }
+        const activeOtherSockets = this.ctx.getWebSockets().filter(s => s !== ws && s.readyState === 1);
+        if (activeOtherSockets.some(s => (s.deserializeAttachment() as SocketAttachment | null)?.sessionDeadline !== wsDeadline)) {
+            return;
+        }
+
+        // Skip teardown when alarm was already purged across hibernation by a prior sealTunnel() call.
         const currentAlarm = await this.ctx.storage.getAlarm();
         if (currentAlarm === null) return;
 
-        const myRole = tags[0] as Role; // Safe index of the first tag element.
-        
-        const activeSameRoleSockets = this.ctx.getWebSockets(myRole).filter(s => s !== ws && s.readyState === 1);
-        if (activeSameRoleSockets.length > 0) {
-            console.log(`[caBLE] Old socket of role [${myRole}] closed after replacement. Keeping session active.`);
-            return;
-        }
-
-        const targetRole: Role = myRole === "client" ? "authenticator" : "client";
-        const peerSockets = this.ctx.getWebSockets(targetRole).filter(s => s.readyState === 1);
-        
-        if (peerSockets.length > 0) {
-            // Use RECONNECT_GRACE_MS or default to 30s.
-            const configuredGrace = Number(this.env.RECONNECT_GRACE_MS ?? "30000");
-            const gracePeriodMs = Number.isFinite(configuredGrace) && configuredGrace >= 1000 ? configuredGrace : 30000;
-
-            // Cap reconnect grace period at the surviving peer's session deadline to prevent late disconnects from extending TTL.
-            const peerAttachment = peerSockets[0].deserializeAttachment() as SocketAttachment | null;
-            const graceDeadline = Date.now() + gracePeriodMs;
-            const boundedAlarm = peerAttachment ? Math.min(peerAttachment.sessionDeadline, graceDeadline) : graceDeadline;
-            
-            await this.ctx.storage.setAlarm(boundedAlarm); 
-            console.log(`[caBLE] Peer [${myRole}] disconnected. Initiating ${gracePeriodMs / 1000}s reconnection grace period.`);
-        } else {
-            // Both peers disconnected; schedule teardown in 1 second.
-            await this.ctx.storage.setAlarm(Date.now() + 1000);
-            console.log(`[caBLE] Both peers disconnected. Scheduling absolute teardown in 1s.`);
-        }
+        // Map clean empty close frames (1005) to 1000 to satisfy RFC 6455 close code constraints on outbound close.
+        const closeCode = (code === 1000 || (code === 1005 && wasClean)) ? 1000 : 1001;
+        const closeReason = closeCode === 1000 ? "Peer closed connection" : "Peer disconnected";
+        await this.sealTunnel(closeCode, closeReason, ws);
     }
 
-    /**
-     * Execute tunnel teardown or final storage eviction when lifecycle alarm expires.
-     */
     async alarm() {
-        // Purge all persistent storage once the tombstone anti-replay window expires so Cloudflare garbage-collects the instance.
-        if (this.isTombstonedCache) {
-            console.log(`[caBLE] Tombstone TTL expired. Purging all storage to release SQLite allocation.`);
-            await this.ctx.storage.deleteAll();
-            return;
-        }
-
-        console.log(`[caBLE] Lifecycle alarm triggered. Sealing tunnel room.`);
-        await this.sealTunnel();
+        await this.sealTunnel(1001, "FIDO Connection Lifetime Expired / Timeout");
     }
 
-    /**
-     * Seal the tunnel room, close sockets, and persist tombstone state if applicable.
-     */
-    private async sealTunnel() {
-        // 1. Close all remaining sockets.
-        const survivingSockets = this.ctx.getWebSockets();
-        for (const sock of survivingSockets) {
-            try { 
-                sock.close(1001, "FIDO Connection Lifetime Expired / Timeout"); 
-            } catch (e) {}
-        }
-        
-        if (this.isContactCache === null) {
-            this.isContactCache = !!(await this.ctx.storage.get(DO_STATE_KEYS.IS_CONTACT));
+    private async sealTunnel(closeCode: number, closeReason: string, initiatorWs?: WebSocket) {
+        this.isSealing = true;
+        this.clientPayloadCache = null;
+
+        for (const sock of this.ctx.getWebSockets()) {
+            if (sock !== initiatorWs && sock.readyState === 1) {
+                try {
+                    sock.close(closeCode, closeReason);
+                } catch {}
+            }
         }
 
-        // 2. Clear SQL message buffer with error handling.
-        try {
-            this.db.clearAll();
-        } catch (error) {
-            console.error("[caBLE] SQLite cleanup failed:", error);
-        }
-
-        if (this.isContactCache) {
-            // Purge cached client payload from previous transaction while retaining contact room availability for future linked sessions.
-            this.clientPayloadCache = null;
-            await this.ctx.storage.delete(DO_STATE_KEYS.CLIENT_PAYLOAD);
-            await this.ctx.storage.deleteAlarm();
-            console.log("[caBLE] Resetting contact session state for reuse.");
-        } else {
-            // Tombstone symmetric QR-initiated session to prevent replay attacks, then schedule final storage eviction.
-            this.isTombstonedCache = true;
-            await this.ctx.storage.put(DO_STATE_KEYS.TOMBSTONED, true);
-            await this.ctx.storage.setAlarm(Date.now() + DB_CONFIG.TOMBSTONE_TTL_MS);
-            console.log("[caBLE] Durable Object instance sealed. Scheduled storage eviction in 3m.");
-        }
+        // Atomically purge stored state and active alarms (delete_all_deletes_alarm default since 2026-02-24) for DO eviction.
+        await this.ctx.storage.deleteAll();
     }
 }

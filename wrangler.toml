@@ -1,7 +1,6 @@
 name = "cf-cable"
 main = "src/index.ts"
 # Compatibility date for Durable Objects SQLite and newer runtime APIs.
-# Pending DO alarms must be deleted explicitly using deleteAlarm().
 compatibility_date = "2026-05-26"
 
 routes = [
@@ -35,6 +34,3 @@ persist = true
 
 [observability.issue_detection]
 enabled = false
-
-[vars]
-RECONNECT_GRACE_MS = "30000"

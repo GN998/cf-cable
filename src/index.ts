@@ -55,30 +55,29 @@ export default {
             return createError("Gone: State-assisted transactions are not supported", 410);
         }
 
-        const parts = path.split("/").filter(Boolean);
+        // Split without filtering empty segments so double or trailing slashes fail strict CTAP 2.3 path checks.
+        const parts = path.split("/");
 
-        // Extract identifier (Tunnel ID)
         let identifier: string;
 
         if (isConnect) {
-            // Require exactly 4 segments (/cable/connect/<routing_id>/<tunnel_id>) per CTAP 2.3 Section 11.5.1.1.1.
-            if (parts.length !== 4) {
+            // Require exact "/cable/connect/<routing_id>/<tunnel_id>" structure per CTAP 2.3 Section 11.5.1.1.1.
+            if (parts.length !== 5) {
                 return createError("Bad Request: Malformed connect URL", 400);
             }
 
-            // Enforce 6-character lowercase hex format for routing ID.
-            const routingId = parts[2];
+            const routingId = parts[3];
             if (!/^[a-f0-9]{6}$/.test(routingId)) {
                 return createError("Bad Request: Invalid Routing ID format", 400);
             }
             
-            identifier = parts[3];
+            identifier = parts[4];
         } else {
-            // Enforce exactly 3 parts for "/cable/new/<tunnel_id>" pursuant to CTAP 2.3 strict path formatting constraints.
-            if (parts.length !== 3) {
+            // Require exact "/cable/new/<tunnel_id>" structure to reject malformed paths at the stateless edge.
+            if (parts.length !== 4) {
                 return createError("Bad Request: Malformed URL path", 400);
             }
-            identifier = parts[2];
+            identifier = parts[3];
         }
 
         // 5. Strict identifier format validation to defend against path traversal or injection.
