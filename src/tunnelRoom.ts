@@ -103,12 +103,14 @@ export class TunnelRoom extends DurableObject<Env> {
     }
 
     async webSocketMessage(ws: WebSocket, message: ArrayBuffer | string) {
-        // Drop in-flight frames from closing sockets or tunnels undergoing teardown.
-        if (this.isSealing || ws.readyState !== 1) return;
+        // Drop in-flight frames once tunnel teardown has started while still relaying final frames coalesced with a peer Close frame.
+        if (this.isSealing) return;
 
         const check = validateFrame(message);
         if (!check.valid) {
-            ws.close(check.code!, check.reason);
+            if (ws.readyState === 1) {
+                ws.close(check.code!, check.reason);
+            }
             await this.sealTunnel(1001, "Peer protocol violation", ws);
             return;
         }
@@ -117,7 +119,9 @@ export class TunnelRoom extends DurableObject<Env> {
         const attachment = ws.deserializeAttachment() as SocketAttachment | null;
         const currentFrames = (attachment?.relayedFrames ?? 0) + 1;
         if (currentFrames > DB_CONFIG.MAX_RELAYED_FRAMES) {
-            ws.close(1008, "Policy Violation: Maximum session frame limit exceeded");
+            if (ws.readyState === 1) {
+                ws.close(1008, "Policy Violation: Maximum session frame limit exceeded");
+            }
             await this.sealTunnel(1001, "Peer policy violation", ws);
             return;
         }
@@ -134,7 +138,9 @@ export class TunnelRoom extends DurableObject<Env> {
 
         // Tear down immediately when counterparty is absent because CTAP 2.3 Noise sessions cannot resume across disconnects.
         if (peerSockets.length === 0) {
-            ws.close(1001, "Peer disconnected");
+            if (ws.readyState === 1) {
+                ws.close(1001, "Peer disconnected");
+            }
             await this.sealTunnel(1001, "Peer disconnected", ws);
             return;
         }
@@ -144,16 +150,35 @@ export class TunnelRoom extends DurableObject<Env> {
                 peer.send(message);
             } catch (error) {
                 console.error("[caBLE] Failed to relay frame to peer:", error);
-                ws.close(1001, "Peer disconnected");
+                if (ws.readyState === 1) {
+                    ws.close(1001, "Peer disconnected");
+                }
                 await this.sealTunnel(1001, "Peer disconnected", ws);
                 return;
             }
         }
     }
 
-    async webSocketClose(ws: WebSocket, code: number, _reason: string, wasClean: boolean) {
-        // Rely on runtime auto-reply for incoming Close frames (compatibility_date >= 2026-04-07) and propagate teardown.
-        await this.handleDisconnect(ws, code, wasClean);
+    async webSocketClose(ws: WebSocket, code: number, reason: string, wasClean: boolean) {
+        try {
+            // Propagate teardown before replying with close() so ws.deserializeAttachment() runs before the socket transitions to CLOSED.
+            await this.handleDisconnect(ws, code, wasClean);
+        } finally {
+            // Reply to peer-initiated Close frames explicitly because hibernatable WebSockets stay CLOSING even with web_socket_auto_reply_to_close enabled.
+            if (ws.readyState === 2) {
+                // Omit reserved or out-of-range status codes (e.g., 1005) on outbound Close frames per RFC 6455.
+                const isValidReplyCode =
+                    code >= 1000 && code < 5000 &&
+                    code !== 1004 && code !== 1005 && code !== 1006 && code !== 1015;
+                try {
+                    if (isValidReplyCode) {
+                        ws.close(code, reason);
+                    } else {
+                        ws.close();
+                    }
+                } catch {}
+            }
+        }
     }
 
     async webSocketError(ws: WebSocket, _error: unknown) {
@@ -175,7 +200,8 @@ export class TunnelRoom extends DurableObject<Env> {
             return;
         }
         const activeOtherSockets = this.ctx.getWebSockets().filter(s => s !== ws && s.readyState === 1);
-        if (activeOtherSockets.some(s => (s.deserializeAttachment() as SocketAttachment | null)?.sessionDeadline !== wsDeadline)) {
+        // when the closing socket has a known deadline that differs from an active peer
+        if (wsDeadline !== undefined && activeOtherSockets.some(s => (s.deserializeAttachment() as SocketAttachment | null)?.sessionDeadline !== wsDeadline)) {
             return;
         }
 

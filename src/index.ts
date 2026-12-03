@@ -2,7 +2,7 @@
 import { Env } from "./types";
 import { TunnelRoom } from "./tunnelRoom";
 import { validateIdentifier } from "./utils/fido";
-import { createError, createOptionsResponse } from "./utils/response";
+import { createError } from "./utils/response";
 import { withExponentialBackoff } from "./utils/retry";
 
 // Export the Durable Object class so the Cloudflare Workers runtime can discover, bind, and instantiate it.
@@ -10,21 +10,15 @@ export { TunnelRoom };
 
 export default {
     /**
-     * Gateway Fetch Interceptor
-     * Stateless router focused on protocol validation, security checks, and Durable Objects routing.
+     * Route validated FIDO caBLE WebSocket upgrades to their target Durable Object room at the stateless edge.
      */
     async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-        // 1. Fast path for CORS OPTIONS preflight request
-        if (request.method === "OPTIONS") {
-            return createOptionsResponse();
-        }
-
-        // 2. HTTP method constraint: WebSocket upgrades must use GET requests
+        // Reject non-GET methods (including OPTIONS) because RFC 6455 WebSocket upgrades strictly require GET.
         if (request.method !== "GET") {
             return createError("Method Not Allowed", 405);
         }
 
-        // 3. Strict WebSocket upgrade headers validation
+        // Strict WebSocket upgrade headers validation
         const upgradeHeader = request.headers.get("Upgrade") || "";
         const isWebSocketUpgrade = upgradeHeader.toLowerCase().split(",").map(s => s.trim()).includes("websocket");
         if (!isWebSocketUpgrade) {
@@ -37,7 +31,7 @@ export default {
             return createError("Forbidden: Invalid WebSocket Protocol", 403);
         }
 
-        // 4. Endpoint and route analysis
+        // Endpoint and route analysis
         const url = new URL(request.url);
         const path = url.pathname;
         
@@ -80,16 +74,16 @@ export default {
             identifier = parts[3];
         }
 
-        // 5. Strict identifier format validation to defend against path traversal or injection.
+        // Strict identifier format validation to defend against path traversal or injection.
         if (!validateIdentifier(identifier, isContact)) {
             return createError("Bad Request: Invalid Identifier format", 400);
         }
 
-        // 6. Routing: Map request to a unique Durable Object instance.
+        // Map request to a unique Durable Object instance.
         const namespaceKey = `tunnel:${identifier}`;
         const doId = env.TUNNEL_ROOM.idFromName(namespaceKey);
 
-        // 7. Forward request with exponential backoff retries.
+        // Forward request with exponential backoff retries.
         try {
             // Return the Durable Object response directly to preserve WebSocket hibernation context.
             return await withExponentialBackoff(async () => {

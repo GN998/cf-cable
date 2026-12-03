@@ -22,9 +22,9 @@ export const DB_CONFIG = {
     MAX_RELAYED_FRAMES: 200,
 
     /**
-     * Enforce absolute session lifetime (in milliseconds) to accommodate user verification and the 2-minute post-shutdown window required by CTAP 2.3.
+     * Enforce a 5-minute absolute session lifetime to align with the W3C WebAuthn default ceremony timeout and CTAP 2.3 post-shutdown window.
      */
-    SESSION_TTL_MS: 121000,
+    SESSION_TTL_MS: 300000,
 } as const;
 
 export interface DOError extends Error {
