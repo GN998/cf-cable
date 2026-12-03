@@ -3,9 +3,10 @@ main = "src/index.ts"
 # Compatibility date for Durable Objects SQLite and newer runtime APIs.
 compatibility_date = "2026-05-26"
 
-routes = [
-  { pattern = "cable.yourdomain.com", custom_domain = true } 
-]
+
+# routes = [
+#   { pattern = "cable.yourdomain.com", custom_domain = true } 
+# ]
 
 [[durable_objects.bindings]]
 name = "TUNNEL_ROOM"
