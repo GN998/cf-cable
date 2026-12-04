@@ -6,6 +6,7 @@ import { createError } from "./utils/response";
 
 interface SocketAttachment {
     relayedFrames: number;
+    relayedBytes: number;
     sessionDeadline: number;
 }
 
@@ -75,7 +76,7 @@ export class TunnelRoom extends DurableObject<Env> {
         const [client, server] = Object.values(pair);
 
         this.ctx.acceptWebSocket(server, [role]);
-        server.serializeAttachment({ relayedFrames: 0, sessionDeadline });
+        server.serializeAttachment({ relayedFrames: 0, relayedBytes: 0, sessionDeadline });
 
         // Arm lifecycle alarm only when initializing a fresh room to avoid redundant billed row writes on peer join.
         if (!hasValidAlarm) {
@@ -115,18 +116,23 @@ export class TunnelRoom extends DurableObject<Env> {
             return;
         }
 
-        // Track frame count in socket attachment to cap relay abuse across hibernation without billed storage writes.
+        // Track frame and byte totals in socket attachment to cap relay abuse across hibernation without billed storage writes.
         const attachment = ws.deserializeAttachment() as SocketAttachment | null;
         const currentFrames = (attachment?.relayedFrames ?? 0) + 1;
-        if (currentFrames > DB_CONFIG.MAX_RELAYED_FRAMES) {
+        const currentBytes = (attachment?.relayedBytes ?? 0) + (message as ArrayBuffer).byteLength;
+        if (currentFrames > DB_CONFIG.MAX_RELAYED_FRAMES || currentBytes > DB_CONFIG.MAX_RELAYED_BYTES) {
             if (ws.readyState === 1) {
-                ws.close(1008, "Policy Violation: Maximum session frame limit exceeded");
+                const reason = currentFrames > DB_CONFIG.MAX_RELAYED_FRAMES
+                    ? "Policy Violation: Maximum session frame limit exceeded"
+                    : "Policy Violation: Maximum session byte limit exceeded";
+                ws.close(1008, reason);
             }
             await this.sealTunnel(1001, "Peer policy violation", ws);
             return;
         }
         ws.serializeAttachment({
             relayedFrames: currentFrames,
+            relayedBytes: currentBytes,
             sessionDeadline: attachment?.sessionDeadline ?? Date.now() + DB_CONFIG.SESSION_TTL_MS
         });
 
