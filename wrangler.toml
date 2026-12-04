@@ -1,7 +1,7 @@
 name = "cf-cable"
 main = "src/index.ts"
-# Compatibility date for Durable Objects SQLite and newer runtime APIs.
-compatibility_date = "2026-05-26"
+# Pin runtime baseline to adopt DO I/O eviction guards and module registry updates.
+compatibility_date = "2026-12-01"
 
 workers_dev = false
 preview_urls = false
