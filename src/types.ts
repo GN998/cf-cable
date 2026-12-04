@@ -10,7 +10,8 @@ export interface Env {
 
 export const DO_STATE_KEYS = {
     /**
-     * Persist hex-encoded X-caBLE-Client-Payload across hibernation so the mobile authenticator can derive EID and PSK keys upon joining.
+     * Persist hex-encoded X-caBLE-Client-Payload across hibernation per CTAP 2.3 §11.5.2 /
+     * PXP v1.0 §5.3.2 so the joining CMHD can derive BLE EID and Noise PSK keys.
      */
     CLIENT_PAYLOAD: "state:client_payload",
 } as const;
@@ -22,12 +23,14 @@ export const DB_CONFIG = {
     MAX_RELAYED_FRAMES: 50,
 
     /**
-     * Cap cumulative relayed ciphertext bytes per connection to curb proxy abuse while accommodating a max-size CTAP 2.3 frame plus handshake overhead.
+     * Cap cumulative relayed ciphertext bytes per connection to curb proxy abuse while
+     * accommodating a max-size CTAP 2.3 / PXP v1.0 payload plus Noise handshake overhead.
      */
     MAX_RELAYED_BYTES: 2097152,
 
     /**
-     * Enforce a 5-minute absolute session lifetime to align with the W3C WebAuthn default ceremony timeout and CTAP 2.3 post-shutdown window.
+     * Enforce a 5-minute absolute session lifetime to align with the W3C WebAuthn Level 3 §15.1
+     * default ceremony timeout and the CTAP 2.3 §11.5.1.2 / PXP v1.0 §6.2 post-shutdown window.
      */
     SESSION_TTL_MS: 300000,
 } as const;

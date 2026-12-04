@@ -39,7 +39,7 @@ export class TunnelRoom extends DurableObject<Env> {
         const activePeerSockets = this.ctx.getWebSockets(peerRole).filter(s => s.readyState === 1);
         const activeSameRoleSockets = this.ctx.getWebSockets(role).filter(s => s.readyState === 1);
 
-        // Reject orphaned "/cable/connect/" upgrades because the authenticator must allocate "/cable/new/" before BLE advertising.
+        // Reject orphaned "/cable/connect/" upgrades because the CMHD must allocate "/cable/new/" to obtain a routing ID before BLE advertising.
         if (isConnect && activePeerSockets.length === 0) {
             return createError("Not Found: Tunnel is not active", 404);
         }
@@ -49,7 +49,7 @@ export class TunnelRoom extends DurableObject<Env> {
             return createError("Forbidden: Room is full", 403);
         }
 
-        // Persist X-caBLE-Client-Payload on state-assisted initiation so the authenticator can derive EID and PSK keys.
+        // Persist X-caBLE-Client-Payload on state-assisted initiation per CTAP 2.3 §11.5.2 / PXP v1.0 §5.3.2 so the CMHD can derive EID and PSK keys.
         if (isContact && hasClientPayload) {
             const normalizedPayload = clientPayload.toLowerCase();
             this.clientPayloadCache = normalizedPayload;
@@ -199,14 +199,14 @@ export class TunnelRoom extends DurableObject<Env> {
 
         const myRole = tags[0] as Role;
 
-        // Ignore delayed close events from pre-pairing sockets replaced by an active session or from prior expired sessions.
+        // Ignore delayed close events from pre-pairing sockets replaced by an active session.
         const wsDeadline = (ws.deserializeAttachment() as SocketAttachment | null)?.sessionDeadline;
         const activeSameRoleSockets = this.ctx.getWebSockets(myRole).filter(s => s !== ws && s.readyState === 1);
         if (activeSameRoleSockets.length > 0) {
             return;
         }
         const activeOtherSockets = this.ctx.getWebSockets().filter(s => s !== ws && s.readyState === 1);
-        // when the closing socket has a known deadline that differs from an active peer
+        // Skip teardown when a closing socket carries an older session deadline so stale disconnects cannot abort a newer session.
         if (wsDeadline !== undefined && activeOtherSockets.some(s => (s.deserializeAttachment() as SocketAttachment | null)?.sessionDeadline !== wsDeadline)) {
             return;
         }
