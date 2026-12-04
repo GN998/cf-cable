@@ -18,7 +18,7 @@ export default {
             return createError("Method Not Allowed", 405);
         }
 
-        // Strict WebSocket upgrade headers validation
+        // Require RFC 6455 Upgrade and CTAP 2.3 §11.5.1.1.1 / PXP v1.0 §6.1.1 "fido.cable" subprotocol before waking a Durable Object.
         const upgradeHeader = request.headers.get("Upgrade") || "";
         const isWebSocketUpgrade = upgradeHeader.toLowerCase().split(",").map(s => s.trim()).includes("websocket");
         if (!isWebSocketUpgrade) {
@@ -31,11 +31,10 @@ export default {
             return createError("Forbidden: Invalid WebSocket Protocol", 403);
         }
 
-        // Endpoint and route analysis
         const url = new URL(request.url);
         const path = url.pathname;
         
-        // Enforce strict prefix matching because CTAP 2.3 requires pre-derived identifiers in all tunnel paths.
+        // Enforce strict prefix matching because caBLEv2 / PXP requires pre-derived identifiers in all tunnel paths.
         const isNew = path.startsWith("/cable/new/");
         const isConnect = path.startsWith("/cable/connect/");
         const isContact = path.startsWith("/cable/contact/"); 
@@ -44,18 +43,18 @@ export default {
             return createError("Not Found: Invalid FIDO endpoint", 404);
         }
 
-        // Return 410 Gone on state-assisted transactions per CTAP 2.3 Section 11.5.2 so clients evict stale linking data and fall back to QR-initiated flows.
+        // Return 410 Gone on state-assisted transactions per CTAP 2.3 §11.5.2 / PXP v1.0 §5.3.2 so clients evict stale linking data and fall back to QR flows.
         if (isContact) {
             return createError("Gone: State-assisted transactions are not supported", 410);
         }
 
-        // Split without filtering empty segments so double or trailing slashes fail strict CTAP 2.3 path checks.
+        // Split without filtering empty segments so double or trailing slashes fail strict path segment checks.
         const parts = path.split("/");
 
         let identifier: string;
 
         if (isConnect) {
-            // Require exact "/cable/connect/<routing_id>/<tunnel_id>" structure per CTAP 2.3 Section 11.5.1.1.1.
+            // Require exact "/cable/connect/<routing_id>/<tunnel_id>" structure per CTAP 2.3 §11.5.1.1.1 / PXP v1.0 §6.1.1.
             if (parts.length !== 5) {
                 return createError("Bad Request: Malformed connect URL", 400);
             }
@@ -67,27 +66,26 @@ export default {
             
             identifier = parts[4];
         } else {
-            // Require exact "/cable/new/<tunnel_id>" structure to reject malformed paths at the stateless edge.
+            // Require exact "/cable/new/<tunnel_id>" structure per the Chromium caBLEv2 CMHD allocation convention to reject malformed paths at the edge.
             if (parts.length !== 4) {
                 return createError("Bad Request: Malformed URL path", 400);
             }
             identifier = parts[3];
         }
 
-        // Strict identifier format validation to defend against path traversal or injection.
+        // Validate identifier format at the Worker tier to avoid billed Durable Object requests on malformed upgrades.
         if (!validateIdentifier(identifier, isContact)) {
             return createError("Bad Request: Invalid Identifier format", 400);
         }
 
-        // Map request to a unique Durable Object instance.
+        // Derive a deterministic Durable Object ID from the tunnel identifier so both peers converge globally without shard routing.
         const namespaceKey = `tunnel:${identifier}`;
         const doId = env.TUNNEL_ROOM.idFromName(namespaceKey);
 
-        // Forward request with exponential backoff retries.
         try {
             // Return the Durable Object response directly to preserve WebSocket hibernation context.
             return await withExponentialBackoff(async () => {
-                // Fetch a fresh stub on retry to prevent stale connection errors.
+                // Recreate the stub on each retry because a DurableObjectStub must not be reused after throwing an exception.
                 const stub = env.TUNNEL_ROOM.get(doId);
                 return await stub.fetch(request);
             });
