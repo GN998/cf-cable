@@ -42,7 +42,8 @@ export function inferRole(
 export function generateRoutingId(): string {
     const bytes = new Uint8Array(3);
     crypto.getRandomValues(bytes);
-    return Array.from(bytes).map(b => b.toString(16).padStart(2, "0")).join("");
+    // Use native V8 lowercase hex encoding to avoid intermediate array and string allocations.
+    return bytes.toHex();
 }
 
 /**
