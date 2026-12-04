@@ -19,7 +19,7 @@ export const DB_CONFIG = {
     /**
      * Cap total relayed frames per connection to prevent unauthorized data tunneling abuse.
      */
-    MAX_RELAYED_FRAMES: 200,
+    MAX_RELAYED_FRAMES: 50,
 
     /**
      * Enforce a 5-minute absolute session lifetime to align with the W3C WebAuthn default ceremony timeout and CTAP 2.3 post-shutdown window.
