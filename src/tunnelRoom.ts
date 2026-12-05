@@ -72,9 +72,14 @@ export class TunnelRoom extends DurableObject<Env> {
             return createError("Not Found: Tunnel is not active", 404);
         }
 
-        // Prevent duplicate upgrades from disrupting an active Noise session once both roles are paired.
+        // Reject duplicate upgrades once Noise frames have been relayed, while allowing transient
+        // cross-colo upgrade retries to replace an idle zero-frame socket of the same role.
         if (activePeerSockets.length > 0 && activeSameRoleSockets.length > 0) {
-            return createError("Forbidden: Room is full", 403);
+            const hasStartedSession = (s: WebSocket): boolean =>
+                ((s.deserializeAttachment() as SocketAttachment | null)?.relayedFrames ?? 0) > 0;
+            if (activePeerSockets.some(hasStartedSession) || activeSameRoleSockets.some(hasStartedSession)) {
+                return createError("Forbidden: Room is full", 403);
+            }
         }
 
         // Persist X-caBLE-Client-Payload per identifier on state-assisted initiation per CTAP 2.3 §11.5.2 / PXP v1.0 §5.3.2.
