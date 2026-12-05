@@ -1,6 +1,8 @@
 // src/utils/fido.ts
 import { Role } from "../types";
 
+const MAX_ENCODED_COLO = 17576;
+
 /**
  * Assign participant role deterministically from the tunnel endpoint path rather than
  * fragile `Origin` headers that native OS WebAuthn clients omit.
@@ -9,13 +11,13 @@ import { Role } from "../types";
  * `/cable/connect/` (CTAP 2.3 §11.5.1.1.1 / PXP v1.0 §6.1.1) to `client`.
  */
 export function inferRole(
-    path: string, 
+    path: string,
     hasClientPayload: boolean
 ): Role {
     const isContact = path.startsWith("/cable/contact/");
     const isConnect = path.startsWith("/cable/connect/");
     const isNew = path.startsWith("/cable/new/");
-    
+
     // Map "/cable/new/" to "authenticator" because the CMHD allocates the tunnel before advertising its routing ID over BLE.
     if (isNew) {
         return "authenticator";
@@ -36,12 +38,66 @@ export function inferRole(
 }
 
 /**
- * Allocate a random 24-bit (6-char lowercase hex) routing ID for the CMHD to embed in its
- * 16-byte BLE proximity advertisement per CTAP 2.3 §11.5.1 / PXP v1.0 §5.4.1.
+ * Normalize edge IATA airport codes so missing or local-dev metadata still maps to a
+ * deterministic 15-bit base-26 shard coordinate.
  */
-export function generateRoutingId(): string {
-    const bytes = new Uint8Array(3);
-    crypto.getRandomValues(bytes);
+function normalizeColo(colo: unknown): string {
+    return typeof colo === "string" && /^[A-Z]{3}$/.test(colo) ? colo : "UNK";
+}
+
+/**
+ * Map "/cable/new/" upgrades to a single warm Durable Object shard per edge colo to
+ * eliminate cold global idFromName coordination without diluting warm hit rates.
+ */
+export function resolveNewShardKey(colo: unknown): string {
+    return `shard:${normalizeColo(colo)}`;
+}
+
+/**
+ * Decode the 24-bit routing ID on "/cable/connect/" to converge the client onto the
+ * authenticator's warm colo shard without external KV lookups, returning null on invalid coordinates.
+ */
+export function resolveConnectShardKey(routingId: string): string | null {
+    const packed = parseInt(routingId, 16);
+    const encodedColo = (packed >>> 9) & 0x7fff;
+    if (encodedColo < 1 || encodedColo > MAX_ENCODED_COLO) {
+        return null;
+    }
+
+    const coloIndex = encodedColo - 1;
+    const c0 = Math.floor(coloIndex / 676) + 65;
+    const rem = coloIndex % 676;
+    const c1 = Math.floor(rem / 26) + 65;
+    const c2 = (rem % 26) + 65;
+
+    return `shard:${String.fromCharCode(c0, c1, c2)}`;
+}
+
+/**
+ * Pack the 15-bit edge colo index and 9-bit random salt into the 24-bit BLE routing ID
+ * per CTAP 2.3 §11.5.1 / PXP v1.0 §5.4.1 so peers converge on the authoritative warm shard.
+ */
+export function generateRoutingId(shardKey: string | undefined): string {
+    const shardColo = shardKey?.startsWith("shard:") ? shardKey.slice(6) : undefined;
+    const normColo = normalizeColo(shardColo);
+
+    // Offset base-26 index by +1 so valid routing IDs never collide with all-zero 000000 sentinels.
+    const encodedColo =
+        (normColo.charCodeAt(0) - 65) * 676 +
+        (normColo.charCodeAt(1) - 65) * 26 +
+        (normColo.charCodeAt(2) - 65) +
+        1;
+
+    const rand = new Uint8Array(2);
+    crypto.getRandomValues(rand);
+    const salt = ((rand[0] << 8) | rand[1]) & 0x1ff;
+    const packed = (encodedColo << 9) | salt;
+
+    const bytes = new Uint8Array([
+        (packed >>> 16) & 0xff,
+        (packed >>> 8) & 0xff,
+        packed & 0xff,
+    ]);
     // Use native V8 lowercase hex encoding to avoid intermediate array and string allocations.
     return bytes.toHex();
 }

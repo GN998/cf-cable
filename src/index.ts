@@ -1,7 +1,7 @@
 // src/index.ts
 import { Env } from "./types";
 import { TunnelRoom } from "./tunnelRoom";
-import { validateIdentifier } from "./utils/fido";
+import { validateIdentifier, resolveNewShardKey, resolveConnectShardKey } from "./utils/fido";
 import { createError } from "./utils/response";
 import { withExponentialBackoff } from "./utils/retry";
 
@@ -10,7 +10,7 @@ export { TunnelRoom };
 
 export default {
     /**
-     * Route validated FIDO caBLE WebSocket upgrades to their target Durable Object room at the stateless edge.
+     * Route validated FIDO caBLE WebSocket upgrades to their target Durable Object shard at the stateless edge.
      */
     async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
         // Reject non-GET methods (including OPTIONS) because RFC 6455 WebSocket upgrades strictly require GET.
@@ -33,11 +33,11 @@ export default {
 
         const url = new URL(request.url);
         const path = url.pathname;
-        
+
         // Enforce strict prefix matching because caBLEv2 / PXP requires pre-derived identifiers in all tunnel paths.
         const isNew = path.startsWith("/cable/new/");
         const isConnect = path.startsWith("/cable/connect/");
-        const isContact = path.startsWith("/cable/contact/"); 
+        const isContact = path.startsWith("/cable/contact/");
 
         if (!isNew && !isConnect && !isContact) {
             return createError("Not Found: Invalid FIDO endpoint", 404);
@@ -52,6 +52,7 @@ export default {
         const parts = path.split("/");
 
         let identifier: string;
+        let routingId = "";
 
         if (isConnect) {
             // Require exact "/cable/connect/<routing_id>/<tunnel_id>" structure per CTAP 2.3 §11.5.1.1.1 / PXP v1.0 §6.1.1.
@@ -59,11 +60,11 @@ export default {
                 return createError("Bad Request: Malformed connect URL", 400);
             }
 
-            const routingId = parts[3];
+            routingId = parts[3];
             if (!/^[a-f0-9]{6}$/.test(routingId)) {
                 return createError("Bad Request: Invalid Routing ID format", 400);
             }
-            
+
             identifier = parts[4];
         } else {
             // Require exact "/cable/new/<tunnel_id>" structure per the Chromium caBLEv2 CMHD allocation convention to reject malformed paths at the edge.
@@ -78,8 +79,14 @@ export default {
             return createError("Bad Request: Invalid Identifier format", 400);
         }
 
-        // Derive a deterministic Durable Object ID from the tunnel identifier so both peers converge globally without shard routing.
-        const namespaceKey = `tunnel:${identifier}`;
+        // Route upgrades to a single warm per-colo Durable Object shard encoded in the 24-bit routing ID to eliminate cold global coordination.
+        const namespaceKey = isConnect
+            ? resolveConnectShardKey(routingId)
+            : resolveNewShardKey(request.cf?.colo);
+        if (namespaceKey === null) {
+            return createError("Not Found: Tunnel is not active", 404);
+        }
+
         const doId = env.TUNNEL_ROOM.idFromName(namespaceKey);
 
         try {

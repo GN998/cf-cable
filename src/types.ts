@@ -33,6 +33,12 @@ export const DB_CONFIG = {
      * default ceremony timeout and the CTAP 2.3 §11.5.1.2 / PXP v1.0 §6.2 post-shutdown window.
      */
     SESSION_TTL_MS: 300000,
+
+    /**
+     * Coalesce shared shard alarms into 30-second buckets to batch residual sweeps and avoid
+     * per-tunnel billed alarm write amplification.
+     */
+    ALARM_COALESCE_MS: 30000,
 } as const;
 
 export interface DOError extends Error {
