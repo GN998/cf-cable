@@ -36,8 +36,21 @@ export class TunnelRoom extends DurableObject<Env> {
         const role = inferRole(path, hasClientPayload);
         const peerRole: Role = role === "client" ? "authenticator" : "client";
 
-        const activePeerSockets = this.ctx.getWebSockets(peerRole).filter(s => s.readyState === 1);
-        const activeSameRoleSockets = this.ctx.getWebSockets(role).filter(s => s.readyState === 1);
+        let activePeerSockets = this.ctx.getWebSockets(peerRole).filter(s => s.readyState === 1);
+        let activeSameRoleSockets = this.ctx.getWebSockets(role).filter(s => s.readyState === 1);
+
+        let now = Date.now();
+        const anchorSocket = activePeerSockets[0] ?? activeSameRoleSockets[0];
+        const anchorDeadline = (anchorSocket?.deserializeAttachment() as SocketAttachment | null)?.sessionDeadline;
+        const hasExpiredPeer = activePeerSockets.length > 0 && anchorDeadline !== undefined && anchorDeadline <= now;
+
+        // Seal an expired session before evaluating room guards when an overdue alarm has not fired yet, preventing split sessionDeadlines across peers.
+        if (hasExpiredPeer) {
+            await this.sealTunnel(1001, "FIDO Connection Lifetime Expired / Timeout");
+            activePeerSockets = [];
+            activeSameRoleSockets = [];
+            now = Date.now();
+        }
 
         // Reject orphaned "/cable/connect/" upgrades because the CMHD must allocate "/cable/new/" to obtain a routing ID before BLE advertising.
         if (isConnect && activePeerSockets.length === 0) {
@@ -57,9 +70,7 @@ export class TunnelRoom extends DurableObject<Env> {
         }
 
         // Anchor an immutable session deadline across peer joins to prevent TTL extension without reading storage.
-        const now = Date.now();
-        const anchorSocket = activePeerSockets[0] ?? activeSameRoleSockets[0];
-        const existingDeadline = (anchorSocket?.deserializeAttachment() as SocketAttachment | null)?.sessionDeadline;
+        const existingDeadline = hasExpiredPeer ? undefined : anchorDeadline;
         const hasValidAlarm = existingDeadline !== undefined && existingDeadline > now;
         const sessionDeadline = hasValidAlarm ? existingDeadline : now + DB_CONFIG.SESSION_TTL_MS;
 
