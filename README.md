@@ -1,45 +1,40 @@
-# ☁️ cf-cable
+# cf-cable
 
-A serverless WebSocket server for **FIDO2 / Passkey cross-device authentication** (`caBLE v2` / CTAP 2.3), running on Cloudflare Workers and Durable Objects.
+A serverless FIDO2 / Passkey cross-device authentication tunnel service (`caBLE v2` / CTAP 2.3), built on Cloudflare Workers and Durable Objects.
 
-When signing in with a Passkey by scanning a QR code on a computer with a phone, this service provides the standard WebSocket endpoint that allows both devices to connect and exchange end-to-end encrypted WebAuthn messages.
+When signing in with a Passkey by scanning a QR code on a computer with a phone, this service provides the standard WebSocket tunnel for both devices to exchange end-to-end encrypted WebAuthn messages. The server only handles binary frames and cannot read the payload.
 
-## ✨ Features
+## Features
 
-* **☁️ Serverless Deployment:** Runs entirely on Cloudflare Workers and Durable Objects — no VPS, Linux upgrades, or Docker containers to maintain.
-* **🔑 Standard Passkey QR Flow:** Supports QR-initiated cross-device WebAuthn authentication (`/cable/new/` and `/cable/connect/`) using the `fido.cable` WebSocket subprotocol.
-* **📦 Handshake Message Buffering:** Uses Durable Object SQLite storage to temporarily buffer early binary frames (up to 30 frames) if one device connects slightly before the other, delivering them in order once both sides are online.
-* **🧹 Automatic Session Cleanup:** Limits each session room to two devices, automatically closes inactive sessions (121s lifetime, 30s reconnect grace period), and seals completed sessions (`410 Gone`) to prevent reuse.
+* **Serverless Architecture**: Runs entirely on Cloudflare Workers and Durable Objects, with no standalone servers to maintain.
+* **Standard QR Flow**: Supports QR-initiated cross-device authentication (`/cable/new/` and `/cable/connect/`) using the `fido.cable` subprotocol.
+* **Automatic Session Management**: Allows binary frames only, enforces a 5-minute maximum session lifetime, and automatically closes the tunnel when either side disconnects.
 
-## ⚠️ Compliance and Disclaimer
+## Quick Start
 
-The code is provided 'as is', and the developers assume no liability for any misuse, damages, or legal consequences arising from its deployment.
+### 1. Deploy
 
-This project is intended solely for academic research and technical exchange regarding FIDO/WebAuthn cryptographic protocols, demonstrating the implementation principles of caBLE.
+Fork this repository and deploy via the Cloudflare Dashboard (**Workers & Pages → Import a repository**), or deploy using the CLI:
 
-Users must use this project in strict compliance with local laws and regulations. It is strictly prohibited to modify or use this code for any form of illegal activity.
+```bash
+npm install
+npm run deploy
+```
 
-## 🚀 Quick Start
+### 2. Configure Custom Domain
 
-Fork or clone this repository, configure your custom domain, and deploy via **Cloudflare Workers & Pages** (**Continue with GitHub**).
+After deployment, go to the Worker's **Settings → Domains & Routes** in the Cloudflare Dashboard and add your custom production domain.
 
-### Configuration (How to use your own domain)
+## Local Development
 
-Update `wrangler.toml` with your domain managed on Cloudflare:
+```bash
+npm run dev        # Start local dev server
+npm run typecheck  # Run TypeScript type check
+```
 
-~~~toml
-routes = [
-  { pattern = "cable.yourdomain.com", custom_domain = true }
-]
-~~~
+## Acknowledgments
 
-## 🙏 Acknowledgments
-
-This project is made possible thanks to the infrastructure and open standards provided by:
-
-* **[Cloudflare](https://www.cloudflare.com/)**: For providing the Workers and Durable Objects serverless runtime.
-* **[FIDO Alliance](https://fidoalliance.org/)**: For developing and maintaining the open FIDO2/WebAuthn and caBLE protocol specifications that secure the modern web.
-
----
-
-GitHub and LinuxDo
+* [Cloudflare](https://www.cloudflare.com/) — Workers and Durable Objects runtime
+* [FIDO Alliance](https://fidoalliance.org/) & [W3C](https://www.w3.org/) — FIDO2 / WebAuthn and CTAP open standards
+* [Chromium](https://www.chromium.org/) — caBLEv2 reference design and conventions
+* github & linuxdo
