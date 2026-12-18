@@ -20,20 +20,18 @@ tag = "v2"
 new_sqlite_classes = ["TunnelRoom"]
 
 [observability]
-enabled = true
-head_sampling_rate = 1
-redact_query_string = true
+enabled = false
 
 [observability.logs]
-enabled = true
-head_sampling_rate = 0.1
-invocation_logs = true
-persist = true
+enabled = false
+head_sampling_rate = 0
+invocation_logs = false
+persist = false
 
 [observability.traces]
 enabled = false
-head_sampling_rate = 1
+head_sampling_rate = 0
 persist = false
 
 [observability.issues]
-enabled = true
+enabled = false
